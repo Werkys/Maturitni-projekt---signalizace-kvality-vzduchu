@@ -1,0 +1,24 @@
+{
+  "auth": {
+    "displayName": "administrátor",
+    "username": "admin",
+    "password": "admin"
+  },
+  "wifi": {
+    "activeSsid": "Dgabko (2)",
+    "savedNetworks": [
+      {
+        "ssid": "Dgabko (2)",
+        "password": "6muf5dqy",
+        "savedAt": "2026-11-30T08:19:38.275",
+        "isActive": true
+      },
+      {
+        "ssid": "jancik",
+        "password": "••••••••",
+        "savedAt": "2026-11-27T12:00:00.000Z",
+        "isActive": false
+      }
+    ]
+  }
+}

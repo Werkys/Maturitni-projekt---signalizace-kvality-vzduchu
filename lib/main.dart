@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
-import 'screens/dashboard_screen.dart';
+import 'screens/main_shell_screen.dart';
+import 'services/auth_service.dart';
+import 'services/device_config_service.dart';
 
-void main() {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AuthService.instance.init();
+  await DeviceConfigService.instance.init();
   runApp(const AirMonitorApp());
 }
 
@@ -55,7 +59,7 @@ class AirMonitorApp extends StatelessWidget {
           ),
         ),
       ),
-      home: const DashboardScreen(),
+      home: const MainShellScreen(),
     );
   }
 }

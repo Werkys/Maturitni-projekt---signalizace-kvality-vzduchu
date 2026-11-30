@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/air_data_point.dart';
 import '../services/air_quality_service.dart';
+import '../services/device_config_service.dart';
 import '../services/server_api_service.dart';
 import '../widgets/interactive_chart.dart';
 import '../widgets/metric_card.dart';
@@ -17,6 +19,8 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
+  final DeviceConfigService _deviceConfig = DeviceConfigService.instance;
+
   PeriodType _selectedPeriod = PeriodType.week;
   int _selectedMonth = DateTime.now().month;
   int _selectedYear = DateTime.now().year;
@@ -36,7 +40,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
+    _deviceConfig.addListener(_onDeviceConfigUpdate);
+    _initLiveBuffer();
     _initServerAutoPolling();
+  }
+
+  void _onDeviceConfigUpdate() {
+    if (mounted) setState(() {});
+  }
+
+  void _initLiveBuffer() {
+    final now = DateTime.now();
+    final rand = Random(42);
+    for (int i = 14; i >= 0; i--) {
+      final t = now.subtract(Duration(seconds: i * 4));
+      final jitter = rand.nextInt(15) - 7;
+      _liveDataBuffer.add(
+        AirDataPoint(
+          timestamp: t,
+          co2: (_liveCo2 + (i == 0 ? 0 : jitter)).clamp(400, 2500),
+          temperature: _liveTemp,
+          humidity: _liveHum,
+        ),
+      );
+    }
   }
 
   void _initServerAutoPolling() {
@@ -67,6 +94,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   humidity: reading.humidity,
                 ),
               );
+
+              if (_liveDataBuffer.length > 60) {
+                _liveDataBuffer.removeAt(0);
+              }
             }
           }
         } else {
@@ -79,6 +110,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   void dispose() {
+    _deviceConfig.removeListener(_onDeviceConfigUpdate);
     _serverSub?.cancel();
     ServerApiService.instance.stopAutoPolling();
     super.dispose();
@@ -87,6 +119,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Future<void> _refreshServerData() async {
     final reading = await ServerApiService.instance.fetchLatest();
     if (mounted) {
+      if (reading.isSuccess && reading.co2 > 0) {
+        setState(() {
+          _isServerConnected = true;
+          _serverError = null;
+          _liveCo2 = reading.co2;
+          _liveTemp = reading.temperature;
+          _liveHum = reading.humidity;
+          _lastMeasurementTime = reading.timestamp;
+
+          _liveDataBuffer.add(
+            AirDataPoint(
+              timestamp: reading.timestamp,
+              co2: reading.co2,
+              temperature: reading.temperature,
+              humidity: reading.humidity,
+            ),
+          );
+
+          if (_liveDataBuffer.length > 60) {
+            _liveDataBuffer.removeAt(0);
+          }
+        });
+      }
+
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -101,30 +157,32 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  List<AirDataPoint> _getCurrentData() {
-    List<AirDataPoint> baseData;
+  List<AirDataPoint> _getHistoricalData() {
     switch (_selectedPeriod) {
       case PeriodType.week:
-        baseData = AirQualityService.getWeekData('stcc4-main');
-        break;
+        return AirQualityService.getWeekData('stcc4-main');
       case PeriodType.month:
-        baseData = AirQualityService.getMonthData('stcc4-main', _selectedYear, _selectedMonth);
-        break;
+        return AirQualityService.getMonthData('stcc4-main', _selectedYear, _selectedMonth);
       case PeriodType.year:
-        baseData = AirQualityService.getYearData('stcc4-main', _selectedYear);
-        break;
+        return AirQualityService.getYearData('stcc4-main', _selectedYear);
     }
+  }
 
-    if (_liveDataBuffer.isEmpty) {
-      return baseData;
+  String _getHistoricalChartTitle() {
+    switch (_selectedPeriod) {
+      case PeriodType.week:
+        return 'Dlouhodobý přehled – týdenní průměry';
+      case PeriodType.month:
+        final monthName = PeriodSelector.monthNames[_selectedMonth - 1];
+        return 'Dlouhodobý přehled – denní průměry: $monthName $_selectedYear';
+      case PeriodType.year:
+        return 'Dlouhodobý přehled – měsíční průměry: rok $_selectedYear';
     }
-
-    return [...baseData, ..._liveDataBuffer];
   }
 
   @override
   Widget build(BuildContext context) {
-    final data = _getCurrentData();
+    final historicalData = _getHistoricalData();
 
     return Scaffold(
       backgroundColor: const Color(0xFFF7F7F7),
@@ -253,7 +311,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
             const SizedBox(height: 20),
 
-            // Volič období
+            // Horní graf: Živý průběh měření CO2 v čase
+            AirQualityChart(
+              title: 'Aktuální průběh měření CO2 v čase',
+              lineLegend: 'Živé měření',
+              isLive: true,
+              dataPoints: _liveDataBuffer,
+            ),
+
+            const SizedBox(height: 20),
+
+            // Volič období pro dlouhodobý přehled
             PeriodSelector(
               currentPeriod: _selectedPeriod,
               selectedMonth: _selectedMonth,
@@ -263,10 +331,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
               onYearChanged: (y) => setState(() => _selectedYear = y),
             ),
 
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
 
-            // Graf průběhu CO2
-            AirQualityChart(dataPoints: data),
+            // Spodní graf: Dlouhodobý přehled podle vybraného období
+            AirQualityChart(
+              title: _getHistoricalChartTitle(),
+              lineLegend: 'Průměrné CO2',
+              isLive: false,
+              dataPoints: historicalData,
+            ),
           ],
         ),
       ),
