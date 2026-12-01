@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'api_config.dart';
 
 class AuthService extends ChangeNotifier {
   static final AuthService instance = AuthService._internal();
@@ -16,7 +16,7 @@ class AuthService extends ChangeNotifier {
   static const String defaultUsername = 'admin';
   static const String defaultPassword = 'admin';
 
-  String serverBaseUrl = 'http://localhost:8080';
+  String get serverBaseUrl => ApiConfig.primaryBaseUrl;
 
   String _displayName = defaultDisplayName;
   String _username = defaultUsername;
@@ -58,10 +58,9 @@ class AuthService extends ChangeNotifier {
   /// Načte aktuální údaje správce ze serveru
   Future<bool> syncWithServer() async {
     try {
-      final uri = Uri.parse('$serverBaseUrl/api/settings/auth');
-      final resp = await http.get(uri).timeout(const Duration(seconds: 3));
+      final resp = await ApiConfig.getFromBackend('/api/settings/auth');
 
-      if (resp.statusCode == 200) {
+      if (resp != null && resp.statusCode == 200) {
         final data = jsonDecode(utf8.decode(resp.bodyBytes));
         if (data is Map<String, dynamic>) {
           final sDisplay = data['displayName']?.toString();
@@ -109,14 +108,14 @@ class AuthService extends ChangeNotifier {
 
     // 2. Ověření přímo vůči serveru (pokud byly údaje změněny jinde)
     try {
-      final uri = Uri.parse('$serverBaseUrl/api/auth/login');
-      final resp = await http.post(
-        uri,
+      final resp = await ApiConfig.postToBackend(
+        '/api/auth/login',
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({'username': trimmedUser, 'password': enteredPassword}),
-      ).timeout(const Duration(seconds: 3));
+        acceptUnauthorized: true,
+      );
 
-      if (resp.statusCode == 200) {
+      if (resp != null && resp.statusCode == 200) {
         final data = jsonDecode(utf8.decode(resp.bodyBytes));
         if (data is Map<String, dynamic> && data['success'] == true) {
           _isLoggedIn = true;
@@ -180,18 +179,18 @@ class AuthService extends ChangeNotifier {
     // 2. Trvalé uložení na server
     bool serverSuccess = false;
     try {
-      final uri = Uri.parse('$serverBaseUrl/api/settings/auth');
-      final resp = await http.post(
-        uri,
+      final resp = await ApiConfig.postToBackend(
+        '/api/settings/auth',
         headers: {'Content-Type': 'application/json; charset=utf-8'},
         body: jsonEncode({
           'displayName': _displayName,
           'username': _username,
           'password': _password,
         }),
-      ).timeout(const Duration(seconds: 4));
+        timeout: const Duration(seconds: 4),
+      );
 
-      if (resp.statusCode == 200) {
+      if (resp != null && resp.statusCode == 200) {
         serverSuccess = true;
       }
     } catch (_) {

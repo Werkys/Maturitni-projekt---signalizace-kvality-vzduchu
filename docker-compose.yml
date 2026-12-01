@@ -1,0 +1,40 @@
+services:
+  backend:
+    build:
+      context: ./server
+    container_name: air-monitor-backend
+    restart: unless-stopped
+    ports:
+      - "${BACKEND_PORT:-5000}:5000"
+    environment:
+      DATA_DIR: /data
+      ADMIN_DISPLAY_NAME: "${ADMIN_DISPLAY_NAME:-administrátor}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin}"
+      DEFAULT_WIFI_SSID: "${DEFAULT_WIFI_SSID:-jancik}"
+      SIMULATOR_ENABLED: "${SIMULATOR_ENABLED:-false}"
+      SERIAL_PORT: "${SERIAL_PORT:-}"
+      SERIAL_BAUD: "${SERIAL_BAUD:-115200}"
+    volumes:
+      - air_monitor_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: air-monitor-web
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-8080}:80"
+
+volumes:
+  air_monitor_data:

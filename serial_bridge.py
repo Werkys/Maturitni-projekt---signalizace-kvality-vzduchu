@@ -105,6 +105,18 @@ latest_reading = {
 esp_scanned_networks = {}
 esp_scan_event = threading.Event()
 
+serial_log_history = []
+serial_log_lock = threading.Lock()
+
+def log_serial_message(line_str: str):
+    with serial_log_lock:
+        serial_log_history.append({
+            "timestamp": time.strftime("%H:%M:%S"),
+            "text": line_str
+        })
+        if len(serial_log_history) > 300:
+            serial_log_history.pop(0)
+
 active_serial = None
 serial_lock = threading.Lock()
 serial_paused = False
@@ -136,6 +148,10 @@ def parse_line(line: str):
     if not line:
         return
     
+    # Uložíme zprávu do vyrovnávací paměti pro Sériový monitor a vypíšeme do konzole
+    log_serial_message(line)
+    print(f"[COM3] {line}")
+
     latest_reading["raw"] = line
     latest_reading["timestamp"] = time.strftime("%Y-%m-%d %H:%M:%S")
     latest_reading["updated_at"] = time.strftime("%H:%M:%S")
@@ -162,7 +178,7 @@ def parse_line(line: str):
         esp_scan_event.set()
         return
 
-    if "chyba" in line.lower() or "error" in line.lower():
+    if ("chyba" in line.lower() or "error" in line.lower()) and "server" not in line.lower():
         latest_reading["error"] = line
         return
 
@@ -180,16 +196,21 @@ def parse_line(line: str):
         forward_to_remote_server(latest_reading["co2"], latest_reading["temperature"], latest_reading["humidity"])
 
 last_forward_time = 0
+FORWARD_TARGETS = [
+    "http://localhost:5000/api/data",
+    "http://100.118.214.116:5000/api/data",
+    "http://192.168.68.128:5000/api/data",
+]
 
 def _forward_reading_thread(co2, temp, hum):
     import urllib.request
     payload = json.dumps({"co2": co2, "temperature": temp, "humidity": hum}).encode("utf-8")
-    for url in ["http://100.118.214.116:5000/api/data", "http://192.168.68.128:5000/api/data"]:
+    for url in FORWARD_TARGETS:
         try:
             req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=1.5) as resp:
                 if resp.status == 200:
-                    break
+                    continue
         except Exception:
             pass
 
@@ -207,6 +228,7 @@ def send_serial_command(command: str) -> bool:
                 msg = (command.strip() + "\n").encode("utf-8")
                 active_serial.write(msg)
                 active_serial.flush()
+                log_serial_message(f"> {command.strip()}")
                 print(f"[SERIAL OUT] Odesláno: {command.strip()}")
                 return True
             except Exception as e:
@@ -335,6 +357,133 @@ def serial_worker(port_name="COM3", baud=115200):
             latest_reading["error"] = str(e)
             time.sleep(3)
 
+TERMINAL_HTML = """<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Air Monitor – Sériový monitor COM3</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { background: #121212; color: #e0e0e0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  header { background: #0087CD; color: white; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; }
+  header h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; }
+  .badge { background: #004d73; padding: 4px 10px; font-size: 12px; font-weight: bold; border-radius: 2px; }
+  .badge.online { background: #107c41; }
+  .badge.offline { background: #a80000; }
+  #controls { background: #1e1e1e; padding: 10px 20px; display: flex; gap: 10px; align-items: center; border-bottom: 1px solid #333; flex-wrap: wrap; }
+  button { background: #2d2d2d; color: #fff; border: 1px solid #444; padding: 7px 14px; font-size: 13px; cursor: pointer; border-radius: 0; font-weight: 500; }
+  button:hover { background: #3d3d3d; }
+  button.primary { background: #0087CD; border-color: #0087CD; font-weight: bold; }
+  button.primary:hover { background: #006da5; }
+  #terminal { flex: 1; background: #0c0c0c; color: #4af626; font-family: "Consolas", "Courier New", monospace; font-size: 14px; line-height: 1.5; padding: 16px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; }
+  .log-line { margin-bottom: 3px; }
+  .log-time { color: #777; margin-right: 8px; font-size: 12px; }
+  .log-err { color: #ff5555; font-weight: bold; }
+  .log-ok { color: #55ff55; }
+  .log-co2 { color: #ffff55; }
+  .log-cmd { color: #55ffff; font-weight: bold; }
+  #input-bar { background: #1e1e1e; padding: 12px 20px; display: flex; gap: 10px; border-top: 1px solid #333; }
+  #input-bar input { flex: 1; background: #0c0c0c; border: 1px solid #444; color: #fff; padding: 8px 12px; font-size: 14px; font-family: "Consolas", monospace; border-radius: 0; }
+  #input-bar input:focus { outline: none; border-color: #0087CD; }
+  label { font-size: 13px; color: #aaa; display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Air Monitor – Sériový monitor & můstek COM3</h1>
+  <div id="statusBadge" class="badge online">PŘIPOJENO • 115200 Bd</div>
+</header>
+<div id="controls">
+  <button class="primary" onclick="sendCommand('c')">⚡ Provést kalibraci (c)</button>
+  <button onclick="sendCommand('WIFI:SCAN')">🔍 Skenovat Wi-Fi</button>
+  <button onclick="sendCommand('WIFI:DISCONNECT')">❌ Odpojit Wi-Fi</button>
+  <button onclick="clearTerminal()">🗑️ Vymazat okno</button>
+  <label><input type="checkbox" id="autoscroll" checked> Automatické posouvání</label>
+</div>
+<div id="terminal"></div>
+<div id="input-bar">
+  <input type="text" id="cmdInput" placeholder="Zadejte příkaz (např. 'c' pro kalibraci senzoru)..." onkeydown="if(event.key==='Enter') sendInput();">
+  <button class="primary" onclick="sendInput()">Odeslat</button>
+</div>
+<script>
+  let lastIndex = 0;
+  const terminal = document.getElementById('terminal');
+  const autoscroll = document.getElementById('autoscroll');
+  const cmdInput = document.getElementById('cmdInput');
+  const statusBadge = document.getElementById('statusBadge');
+
+  function clearTerminal() {
+    terminal.innerHTML = '';
+    lastIndex = 0;
+  }
+
+  function appendLine(time, text) {
+    const div = document.createElement('div');
+    div.className = 'log-line';
+    let colorClass = '';
+    if (text.startsWith('>')) colorClass = 'log-cmd';
+    else if (text.includes('CHYBA') || text.includes('error')) colorClass = 'log-err';
+    else if (text.includes('[OK]')) colorClass = 'log-ok';
+    else if (text.includes('CO2:')) colorClass = 'log-co2';
+    
+    div.innerHTML = '<span class="log-time">[' + time + ']</span><span class="' + colorClass + '">' + escapeHtml(text) + '</span>';
+    terminal.appendChild(div);
+    if (autoscroll.checked) {
+      terminal.scrollTop = terminal.scrollHeight;
+    }
+  }
+
+  function escapeHtml(str) {
+    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  async function fetchLog() {
+    try {
+      const res = await fetch('/api/serial/log');
+      if (res.ok) {
+        const data = await res.json();
+        statusBadge.className = 'badge ' + (data.connected ? 'online' : 'offline');
+        statusBadge.innerText = data.connected ? 'PŘIPOJENO • 115200 Bd' : 'ODPOJENO';
+        const lines = data.lines || [];
+        if (lines.length > lastIndex) {
+          for (let i = lastIndex; i < lines.length; i++) {
+            appendLine(lines[i].timestamp, lines[i].text);
+          }
+          lastIndex = lines.length;
+        }
+      }
+    } catch(e) {}
+  }
+
+  async function sendCommand(cmd) {
+    if (!cmd) return;
+    try {
+      await fetch('/api/serial/send', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({command: cmd})
+      });
+    } catch (e) {
+      appendLine(new Date().toTimeString().split(' ')[0], '[CHYBA] Selhalo odeslani: ' + e);
+    }
+  }
+
+  function sendInput() {
+    const val = cmdInput.value.trim();
+    if (val) {
+      sendCommand(val);
+      cmdInput.value = '';
+    }
+  }
+
+  setInterval(fetchLog, 750);
+  fetchLog();
+</script>
+</body>
+</html>
+"""
+
 class BridgeRequestHandler(BaseHTTPRequestHandler):
     def _send_cors(self, code=200, content_type="application/json; charset=utf-8"):
         self.send_response(code)
@@ -352,6 +501,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         if path in ["", "/data", "/api/live"]:
             self._send_cors(200)
             self.wfile.write(json.dumps(latest_reading, ensure_ascii=False).encode("utf-8"))
+        elif path in ["/terminal", "/monitor", "/serial"]:
+            self._send_cors(200, content_type="text/html; charset=utf-8")
+            self.wfile.write(TERMINAL_HTML.encode("utf-8"))
+        elif path in ["/api/serial/log", "/serial/log"]:
+            with serial_log_lock:
+                logs = list(serial_log_history)
+            self._send_cors(200)
+            self.wfile.write(json.dumps({
+                "connected": latest_reading.get("connected", False),
+                "lines": logs
+            }, ensure_ascii=False).encode("utf-8"))
         elif path in ["/api/wifi/scan", "/wifi/scan"]:
             networks = scan_real_wifi()
             self._send_cors(200)
@@ -510,7 +670,21 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 "message": "Prikaz kalibrace na 420 ppm byl odeslan do senzoru" if ok else "Chyba komunikace se senzorem"
             }, ensure_ascii=False).encode("utf-8"))
 
-        # 8. Uvolnění / opětovné připojení sériového portu (např. při nahrávání v Arduino IDE)
+        # 8. Odeslání libovolného příkazu na sériový port COM3 (z webového monitoru)
+        elif path in ["/api/serial/send", "/serial/send"]:
+            try:
+                data = json.loads(post_data) if post_data else {}
+                cmd = data.get("command", data.get("cmd", data.get("text", ""))).strip()
+                if not cmd and post_data and not post_data.startswith("{"):
+                    cmd = post_data.strip()
+                ok = send_serial_command(cmd) if cmd else False
+                self._send_cors(200 if ok else 400)
+                self.wfile.write(json.dumps({"success": ok, "command": cmd}, ensure_ascii=False).encode("utf-8"))
+            except Exception as e:
+                self._send_cors(400)
+                self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
+
+        # 9. Uvolnění / opětovné připojení sériového portu (např. při nahrávání v Arduino IDE)
         elif path in ["/api/serial/release", "/serial/release"]:
             global serial_paused, active_serial
             with serial_lock:
@@ -539,15 +713,39 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+def stdin_listener():
+    """Umožňuje psát příkazy z terminálu (stejně jako v Arduino Serial Monitoru)"""
+    try:
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            cmd = line.strip()
+            if cmd:
+                send_serial_command(cmd)
+    except Exception:
+        pass
+
 def run_server(port=8080):
     server = HTTPServer(("0.0.0.0", port), BridgeRequestHandler)
     print(f"Lokální HTTP server běží na http://localhost:{port}")
+    print(f"Sériový monitor je dostupný ve webovém prohlížeči na: http://localhost:{port}/terminal")
+    print("Můžete také psát příkazy (např. 'c' pro kalibraci) přímo sem do tohoto okna terminálu.")
     server.serve_forever()
 
 if __name__ == "__main__":
-    port_arg = "COM3"
-    if len(sys.argv) > 1:
-        port_arg = sys.argv[1]
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Lokální můstek pro COM3 a Air Monitor")
+    parser.add_argument("serial_port", nargs="?", default="COM3", help="Sériový port (výchozí COM3)")
+    parser.add_argument("--http-port", type=int, default=8080, help="HTTP port můstku (výchozí 8080)")
+    parser.add_argument("--target", action="append", default=[], help="Další cílová URL pro přeposílání dat")
+    args = parser.parse_args()
+
+    if args.target:
+        FORWARD_TARGETS = list(args.target) + FORWARD_TARGETS
+
+    port_arg = args.serial_port
     
     # Načtení a případná inicializace nastavení ze souboru
     load_settings()
@@ -555,9 +753,12 @@ if __name__ == "__main__":
     # Načtení posledních známých dat ze serveru pro okamžitý start
     threading.Thread(target=fetch_initial_reading, daemon=True).start()
 
+    # Posluchač klávesnice v okně terminálu
+    threading.Thread(target=stdin_listener, daemon=True).start()
+
     t = threading.Thread(target=serial_worker, args=(port_arg,), daemon=True)
     t.start()
     try:
-        run_server(8080)
+        run_server(args.http_port)
     except KeyboardInterrupt:
         print("\nUkončeno.")

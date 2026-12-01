@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/wifi_network.dart';
+import 'api_config.dart';
 import 'wifi_scanner.dart';
 
 class DeviceConfigService extends ChangeNotifier {
@@ -12,7 +12,7 @@ class DeviceConfigService extends ChangeNotifier {
   static const String _keySavedNetworks = 'device_saved_wifi_networks';
   static const String _keyActiveSsid = 'device_active_wifi_ssid';
 
-  String bridgeUrl = 'http://localhost:8080';
+  String get bridgeUrl => ApiConfig.primaryBaseUrl;
 
   String? _activeSsid;
   final List<SavedWifiNetwork> _savedNetworks = [];
@@ -75,10 +75,9 @@ class DeviceConfigService extends ChangeNotifier {
   /// Načte uložené sítě a stav aktivní sítě ze serveru
   Future<bool> syncWithServer() async {
     try {
-      final uri = Uri.parse('$bridgeUrl/api/settings/wifi');
-      final resp = await http.get(uri).timeout(const Duration(seconds: 3));
+      final resp = await ApiConfig.getFromBackend('/api/settings/wifi');
 
-      if (resp.statusCode == 200) {
+      if (resp != null && resp.statusCode == 200) {
         final data = jsonDecode(utf8.decode(resp.bodyBytes));
         if (data is Map<String, dynamic>) {
           if (data.containsKey('activeSsid')) {
@@ -131,15 +130,15 @@ class DeviceConfigService extends ChangeNotifier {
 
     // 2. Trvalý zápis na server
     try {
-      final uri = Uri.parse('$bridgeUrl/api/settings/wifi');
-      await http.post(
-        uri,
+      await ApiConfig.postToBackend(
+        '/api/settings/wifi',
         headers: {'Content-Type': 'application/json; charset=utf-8'},
         body: jsonEncode({
           'activeSsid': _activeSsid,
           'savedNetworks': _savedNetworks.map((n) => n.toJson()).toList(),
         }),
-      ).timeout(const Duration(seconds: 4));
+        timeout: const Duration(seconds: 4),
+      );
     } catch (_) {}
   }
 
@@ -154,8 +153,7 @@ class DeviceConfigService extends ChangeNotifier {
 
     // Odeslání příkazu k fyzickému odpojení do mikrokontroléru přes lokální můstek
     try {
-      final uri = Uri.parse('$bridgeUrl/api/wifi/disconnect');
-      await http.post(uri).timeout(const Duration(seconds: 2));
+      await ApiConfig.postToBackend('/api/wifi/disconnect', timeout: const Duration(seconds: 2));
     } catch (_) {}
   }
 
@@ -192,12 +190,12 @@ class DeviceConfigService extends ChangeNotifier {
     // Pokud je síť aktivní, odešleme příkaz mikrokontroléru k fyzickému přepojení
     if (setActive) {
       try {
-        final uri = Uri.parse('$bridgeUrl/api/wifi/connect');
-        await http.post(
-          uri,
+        await ApiConfig.postToBackend(
+          '/api/wifi/connect',
           headers: {'Content-Type': 'application/json; charset=utf-8'},
           body: jsonEncode({'ssid': cleanSsid, 'password': password}),
-        ).timeout(const Duration(seconds: 4));
+          timeout: const Duration(seconds: 4),
+        );
       } catch (_) {}
     }
   }
@@ -217,12 +215,12 @@ class DeviceConfigService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final uri = Uri.parse('$bridgeUrl/api/wifi/connect');
-      await http.post(
-        uri,
+      await ApiConfig.postToBackend(
+        '/api/wifi/connect',
         headers: {'Content-Type': 'application/json; charset=utf-8'},
         body: jsonEncode({'ssid': ssid, 'password': targetPass}),
-      ).timeout(const Duration(seconds: 4));
+        timeout: const Duration(seconds: 4),
+      );
     } catch (_) {}
   }
 
@@ -240,11 +238,10 @@ class DeviceConfigService extends ChangeNotifier {
     _isScanning = true;
     notifyListeners();
 
-    // 1. Zkusíme načíst živé sítě z lokálního můstku (běžícího na PC)
+    // 1. Zkusíme načíst živé sítě z lokálního můstku nebo Docker backendu
     try {
-      final uri = Uri.parse('$bridgeUrl/api/wifi/scan');
-      final res = await http.get(uri).timeout(const Duration(seconds: 4));
-      if (res.statusCode == 200) {
+      final res = await ApiConfig.getFromBackend('/api/wifi/scan', timeout: const Duration(seconds: 4));
+      if (res != null && res.statusCode == 200) {
         final decoded = jsonDecode(utf8.decode(res.bodyBytes));
         if (decoded is List) {
           final list = decoded.map((e) {

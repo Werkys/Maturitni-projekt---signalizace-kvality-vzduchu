@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import '../models/air_data_point.dart';
+import 'api_config.dart';
 
 class ServerReading {
   final int co2;
@@ -49,17 +51,9 @@ class ServerApiService {
   static final ServerApiService instance = ServerApiService._internal();
   ServerApiService._internal();
 
-  /// Seznam adres pro automatické přepojení:
-  /// 1. Lokální můstek USB kabelu z portu COM3 na tomto PC (okamžitá odezva, reálný čas)
-  /// 2. Tailscale IP Debian serveru (přístupný odkudkoliv)
-  /// 3. Původní domácí privátní IP
-  static const List<String> candidateUrls = [
-    'http://localhost:8080/data',
-    'http://100.118.214.116:5000/api/data',
-    'http://192.168.68.128:5000/api/data',
-  ];
+  String? _activeBaseUrl;
 
-  String serverUrl = candidateUrls.first;
+  String get serverUrl => '${_activeBaseUrl ?? ApiConfig.primaryBaseUrl}/api/data';
 
   Timer? _pollingTimer;
   final _readingController = StreamController<ServerReading>.broadcast();
@@ -85,32 +79,34 @@ class ServerApiService {
     _isPolling = false;
   }
 
-  /// Ruční stažení aktuálních dat s automatickým přepnutím na funkční endpoint
+  /// Ruční stažení aktuálních dat s automatickým výběrem funkčního endpointu
   Future<ServerReading> fetchLatest() async {
-    // 1. Zkusíme aktuálně nastavenou URL
-    final reading = await _tryFetchFromUrl(serverUrl, timeoutSec: 2);
-    if (reading.isSuccess) {
-      _lastReading = reading;
-      _readingController.add(reading);
-      return reading;
-    }
+    final bases = <String>[
+      if (_activeBaseUrl != null) _activeBaseUrl!,
+      ...ApiConfig.baseCandidates.where((b) => b != _activeBaseUrl),
+    ];
 
-    // 2. Pokud aktuální URL selže, vyzkoušíme ostatní dostupné adresy
-    for (final altUrl in candidateUrls) {
-      if (altUrl == serverUrl) continue;
-      final altReading = await _tryFetchFromUrl(altUrl, timeoutSec: 2);
-      if (altReading.isSuccess) {
-        serverUrl = altUrl; // Uložíme funkční adresu jako primární
-        _lastReading = altReading;
-        _readingController.add(altReading);
-        return altReading;
+    ServerReading? lastError;
+
+    for (final base in bases) {
+      // Docker / Debian backend používá /api/data, lokální serial_bridge podporuje /data
+      for (final path in const ['/api/data', '/data']) {
+        final reading = await _tryFetchFromUrl('$base$path', timeoutSec: 2);
+        if (reading.isSuccess) {
+          _activeBaseUrl = base;
+          ApiConfig.setResolvedBaseUrl(base);
+          _lastReading = reading;
+          _readingController.add(reading);
+          return reading;
+        }
+        lastError = reading;
       }
     }
 
-    // Pokud selhaly všechny možnosti, vrátíme chybu
-    _lastReading = reading;
-    _readingController.add(reading);
-    return reading;
+    final failure = lastError ?? ServerReading.error('Server není dostupný');
+    _lastReading = failure;
+    _readingController.add(failure);
+    return failure;
   }
 
   Future<ServerReading> _tryFetchFromUrl(String url, {int timeoutSec = 2}) async {
@@ -120,40 +116,114 @@ class ServerApiService {
 
       if (response.statusCode == 200) {
         final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-        if (decoded is Map<String, dynamic>) {
+        if (decoded is Map<String, dynamic> && decoded.containsKey('co2')) {
           return ServerReading.fromJson(decoded);
-        } else {
-          return ServerReading.error('Neplatný formát dat ze serveru');
         }
-      } else {
-        return ServerReading.error('Chyba serveru HTTP ${response.statusCode}');
+        return ServerReading.error('Neplatný formát dat ze serveru');
       }
+      return ServerReading.error('Chyba serveru HTTP ${response.statusCode}');
     } catch (e) {
       return ServerReading.error('Nelze se spojit se serverem: $e');
     }
   }
 
+  /// Načte nedávná živá měření z databáze backendu (pro graf po obnovení stránky)
+  Future<List<AirDataPoint>?> fetchRecentReadings({int limit = 60}) async {
+    final base = _activeBaseUrl ?? ApiConfig.primaryBaseUrl;
+    try {
+      final uri = Uri.parse('$base/api/history/recent?limit=$limit');
+      final response = await http.get(uri).timeout(const Duration(seconds: 2));
+      if (response.statusCode != 200) return null;
+
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! List || decoded.isEmpty) return null;
+
+      return decoded.whereType<Map<String, dynamic>>().map((item) {
+        final ts = DateTime.tryParse(item['timestamp']?.toString() ?? '') ?? DateTime.now();
+        return AirDataPoint(
+          timestamp: ts,
+          co2: (item['co2'] as num?)?.toInt() ?? 0,
+          temperature: (item['temperature'] as num?)?.toDouble() ?? 0.0,
+          humidity: (item['humidity'] as num?)?.toDouble() ?? 0.0,
+        );
+      }).toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Načte agregovanou historii (týden / měsíc / rok) ze SQLite databáze backendu
+  Future<List<AirDataPoint>?> fetchHistoricalData({
+    required PeriodType period,
+    required int year,
+    required int month,
+  }) async {
+    final base = _activeBaseUrl ?? ApiConfig.primaryBaseUrl;
+    final periodStr = switch (period) {
+      PeriodType.week => 'week',
+      PeriodType.month => 'month',
+      PeriodType.year => 'year',
+    };
+
+    try {
+      final uri = Uri.parse('$base/api/history?period=$periodStr&year=$year&month=$month');
+      final response = await http.get(uri).timeout(const Duration(seconds: 3));
+      if (response.statusCode != 200) return null;
+
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map<String, dynamic>) return null;
+      if (decoded['hasData'] != true) return null;
+
+      final rawPoints = decoded['points'];
+      if (rawPoints is! List) return null;
+
+      return rawPoints.whereType<Map<String, dynamic>>().map((item) {
+        final ts = DateTime.tryParse(item['timestamp']?.toString() ?? '') ?? DateTime.now();
+        return AirDataPoint(
+          timestamp: ts,
+          co2: (item['co2'] as num?)?.toInt() ?? 0,
+          temperature: (item['temperature'] as num?)?.toDouble() ?? 0.0,
+          humidity: (item['humidity'] as num?)?.toDouble() ?? 0.0,
+          label: item['label']?.toString(),
+        );
+      }).toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Volitelné odeslání testovacího záznamu na server
   Future<bool> sendTestReading({required int co2, required double temp, required double hum}) async {
-    for (final url in [serverUrl, ...candidateUrls]) {
-      try {
-        final uri = Uri.parse(url);
-        final body = jsonEncode({
-          'co2': co2,
-          'temperature': temp,
-          'humidity': hum,
-        });
-        final res = await http.post(
-          uri,
-          headers: {'Content-Type': 'application/json; charset=utf-8'},
-          body: body,
-        ).timeout(const Duration(seconds: 2));
+    final bases = <String>[
+      if (_activeBaseUrl != null) _activeBaseUrl!,
+      ...ApiConfig.baseCandidates.where((b) => b != _activeBaseUrl),
+    ];
 
-        if (res.statusCode == 200) {
-          await fetchLatest();
-          return true;
-        }
-      } catch (_) {}
+    for (final base in bases) {
+      for (final path in const ['/api/data', '/data']) {
+        try {
+          final uri = Uri.parse('$base$path');
+          final body = jsonEncode({
+            'co2': co2,
+            'temperature': temp,
+            'humidity': hum,
+          });
+          final res = await http
+              .post(
+                uri,
+                headers: {'Content-Type': 'application/json; charset=utf-8'},
+                body: body,
+              )
+              .timeout(const Duration(seconds: 2));
+
+          if (res.statusCode == 200) {
+            _activeBaseUrl = base;
+            ApiConfig.setResolvedBaseUrl(base);
+            await fetchLatest();
+            return true;
+          }
+        } catch (_) {}
+      }
     }
     return false;
   }

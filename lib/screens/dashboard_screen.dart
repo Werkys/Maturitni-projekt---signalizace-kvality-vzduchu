@@ -35,6 +35,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   String? _sensorError;
 
   final List<AirDataPoint> _liveDataBuffer = [];
+  List<AirDataPoint>? _remoteHistoricalData;
+  bool _hasLoadedInitialHistory = false;
   StreamSubscription? _serverSub;
 
   @override
@@ -72,6 +74,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     _serverSub = server.readingStream.listen((reading) {
       if (!mounted) return;
+      final wasConnected = _isServerConnected;
       setState(() {
         if (reading.isSuccess) {
           _isServerConnected = true;
@@ -105,6 +108,42 @@ class _DashboardScreenState extends State<DashboardScreen> {
           _serverError = reading.errorMessage;
         }
       });
+
+      if (reading.isSuccess && (!wasConnected || !_hasLoadedInitialHistory)) {
+        _hasLoadedInitialHistory = true;
+        _loadRemoteHistory();
+      }
+    });
+  }
+
+  Future<void> _loadRemoteHistory() async {
+    final recent = await ServerApiService.instance.fetchRecentReadings(limit: 60);
+    final historical = await ServerApiService.instance.fetchHistoricalData(
+      period: _selectedPeriod,
+      year: _selectedYear,
+      month: _selectedMonth,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      if (recent != null && recent.isNotEmpty) {
+        _liveDataBuffer
+          ..clear()
+          ..addAll(recent);
+      }
+      _remoteHistoricalData = historical;
+    });
+  }
+
+  Future<void> _loadHistoricalOnly() async {
+    final historical = await ServerApiService.instance.fetchHistoricalData(
+      period: _selectedPeriod,
+      year: _selectedYear,
+      month: _selectedMonth,
+    );
+    if (!mounted) return;
+    setState(() {
+      _remoteHistoricalData = historical;
     });
   }
 
@@ -158,6 +197,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   List<AirDataPoint> _getHistoricalData() {
+    if (_remoteHistoricalData != null && _remoteHistoricalData!.isNotEmpty) {
+      return _remoteHistoricalData!;
+    }
     switch (_selectedPeriod) {
       case PeriodType.week:
         return AirQualityService.getWeekData('stcc4-main');
@@ -244,43 +286,60 @@ class _DashboardScreenState extends State<DashboardScreen> {
               const SizedBox(height: 14),
             ],
 
-            // Aktuální naměřené hodnoty
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  flex: 4,
-                  child: MetricCard(
-                    title: 'Aktuální oxid uhličitý',
-                    value: '$_liveCo2',
-                    unit: 'ppm',
-                    accentColor: const Color(0xFF0087CD),
-                    subtitle: 'Aktualizováno: ${DateFormat('HH:mm:ss').format(_lastMeasurementTime)}',
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  flex: 3,
-                  child: MetricCard(
-                    title: 'Aktuální teplota',
-                    value: _liveTemp.toStringAsFixed(1),
-                    unit: '°C',
-                    accentColor: const Color(0xFF059669),
-                    subtitle: 'Optimum: 20 – 24 °C',
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  flex: 3,
-                  child: MetricCard(
-                    title: 'Relativní vlhkost',
-                    value: _liveHum.toStringAsFixed(0),
-                    unit: '% RH',
-                    accentColor: const Color(0xFF0284C7),
-                    subtitle: 'Optimum: 40 – 60 %',
-                  ),
-                ),
-              ],
+            // Aktuální naměřené hodnoty – responzivní rozložení pro desktop i telefon
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final co2Card = MetricCard(
+                  title: 'Aktuální oxid uhličitý',
+                  value: '$_liveCo2',
+                  unit: 'ppm',
+                  accentColor: const Color(0xFF0087CD),
+                  subtitle: 'Aktualizováno: ${DateFormat('HH:mm:ss').format(_lastMeasurementTime)}',
+                );
+                final tempCard = MetricCard(
+                  title: 'Aktuální teplota',
+                  value: _liveTemp.toStringAsFixed(1),
+                  unit: '°C',
+                  accentColor: const Color(0xFF059669),
+                  subtitle: 'Optimum: 20 – 24 °C',
+                );
+                final humCard = MetricCard(
+                  title: 'Relativní vlhkost',
+                  value: _liveHum.toStringAsFixed(0),
+                  unit: '% RH',
+                  accentColor: const Color(0xFF0284C7),
+                  subtitle: 'Optimum: 40 – 60 %',
+                );
+
+                if (constraints.maxWidth < 560) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      co2Card,
+                      const SizedBox(height: 12),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(child: tempCard),
+                          const SizedBox(width: 12),
+                          Expanded(child: humCard),
+                        ],
+                      ),
+                    ],
+                  );
+                }
+
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(flex: 4, child: co2Card),
+                    const SizedBox(width: 12),
+                    Expanded(flex: 3, child: tempCard),
+                    const SizedBox(width: 12),
+                    Expanded(flex: 3, child: humCard),
+                  ],
+                );
+              },
             ),
 
             const SizedBox(height: 12),
@@ -326,9 +385,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
               currentPeriod: _selectedPeriod,
               selectedMonth: _selectedMonth,
               selectedYear: _selectedYear,
-              onPeriodChanged: (period) => setState(() => _selectedPeriod = period),
-              onMonthChanged: (m) => setState(() => _selectedMonth = m),
-              onYearChanged: (y) => setState(() => _selectedYear = y),
+              onPeriodChanged: (period) {
+                setState(() => _selectedPeriod = period);
+                _loadHistoricalOnly();
+              },
+              onMonthChanged: (m) {
+                setState(() => _selectedMonth = m);
+                _loadHistoricalOnly();
+              },
+              onYearChanged: (y) {
+                setState(() => _selectedYear = y);
+                _loadHistoricalOnly();
+              },
             ),
 
             const SizedBox(height: 12),
