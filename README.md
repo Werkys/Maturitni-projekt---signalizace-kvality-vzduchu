@@ -15,8 +15,8 @@ Aplikace zpracovává data z měřicího čidla STCC4 a zprostředkovává přeh
   * Zelená (optimální): do 1 000 ppm
   * Žlutá (zvýšená): 1 000 až 1 500 ppm
   * Červená (kritická): nad 1 500 ppm (doporučení okamžitého větrání)
-* **grafy:** Vlastní vykreslování vývoje koncentrace $CO_2$ za zvolené období (týden, měsíc, rok) s vyznačenými referenčními limity.
-* **backend:** Automatické stahování dat přes internet s hlášením aktualního stavu připojení k serveru.
+* **grafy:** Vlastní vykreslování vývoje koncentrace CO_2 za zvolené období (týden, měsíc, rok) s vyznačenými referenčními limity.
+* **backend:** Automatické stahování dat přes internet s hlášením aktualního stavu připojení k serveru. Změna údajů uživatelského účtu administrátora.
 
 ---
 
@@ -38,7 +38,7 @@ Aplikace zpracovává data z měřicího čidla STCC4 a zprostředkovává přeh
 
 ### Spuštění Flutter aplikace
 
-1. Nainstalované Flutter SDK (3.0.0 nebo novější).
+1. Nainstalované Flutter SDK (3.0.0).
 2. Načtení závislostí:
    ```bash
    flutter pub get
